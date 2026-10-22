@@ -123,11 +123,16 @@ def _extract_nfe_meta(xml_bytes: bytes) -> dict:
 def sync_nfe(pfx_path: Path, password: str, cnpj: str, ult_nsu: str,
              xml_dir: Path, tp_amb: str = "1", cuf: str = "43",
              cancel_flag=None, direction: str = "ambas",
-             only_authorized: bool = False) -> tuple[str, int, list]:
+             only_authorized: bool = False, on_batch=None) -> tuple[str, int, list]:
     """
     Download all NF-e since ult_nsu.
     Returns (new_ult_nsu, total_docs, saved_docs_metadata).
     saved_docs_metadata = list of dicts with document info.
+
+    on_batch(new_ult_nsu, batch_meta) é chamado após cada resposta do SEFAZ para
+    persistir o progresso imediatamente. Pela NT 2014.002 toda consulta deve usar
+    o ultNSU da resposta anterior; se o progresso se perder (erro no meio do loop),
+    a próxima execução reenviaria um NSU antigo e o SEFAZ responde cStat 656.
     """
     url = NFE_DIST_URL_PROD if tp_amb == "1" else NFE_DIST_URL_HOM
     current_nsu = ult_nsu
@@ -164,14 +169,22 @@ def sync_nfe(pfx_path: Path, password: str, cnpj: str, ult_nsu: str,
             logger.info(f"NF-e DistDFe: cStat={c_stat} ({x_motivo}), {len(docs)} docs, maxNSU={max_nsu}")
 
             if c_stat == "656":
+                # O retorno 656 informa o ultNSU que o SEFAZ espera; adota-o para que a
+                # próxima consulta (após o bloqueio) siga a sequência correta.
+                if ult_nsu_resp.isdigit() and int(ult_nsu_resp) > int(current_nsu or "0"):
+                    logger.warning(f"NF-e 656: SEFAZ indica ultNSU {ult_nsu_resp} (local era {current_nsu})")
+                    current_nsu = ult_nsu_resp
+                    if on_batch:
+                        on_batch(current_nsu, [])
                 raise RuntimeError(
-                    "NF-e DistDFe: Consumo Indevido (cStat 656). "
-                    "O SEFAZ bloqueou requisições excessivas. Aguarde ~1 hora e tente novamente."
+                    f"NF-e DistDFe: Consumo Indevido (cStat 656) - {x_motivo}. "
+                    "O SEFAZ bloqueia o CNPJ por 1 hora; cada nova tentativa reinicia a contagem."
                 )
 
             if c_stat not in ("137", "138"):
                 raise RuntimeError(f"NF-e DistDFe erro: {c_stat} - {x_motivo}")
 
+            batch_meta = []
             for nsu, schema, xml_bytes in docs:
                 # Filtro: somente autorizadas (procNFe)
                 if only_authorized and not schema.startswith("procNFe"):
@@ -198,7 +211,7 @@ def sync_nfe(pfx_path: Path, password: str, cnpj: str, ult_nsu: str,
                 file_path = dest_dir / filename
                 file_path.write_bytes(xml_bytes)
 
-                saved_meta.append({
+                batch_meta.append({
                     "nsu": nsu,
                     "chave": meta["chave"],
                     "schema": schema,
@@ -207,10 +220,14 @@ def sync_nfe(pfx_path: Path, password: str, cnpj: str, ult_nsu: str,
                     "destinatario": meta["destinatario"],
                     "valor": meta["valor"],
                     "data_emissao": meta["data_emissao"],
+                    "numero": meta["numero"],
                 })
                 total_saved += 1
 
+            saved_meta.extend(batch_meta)
             current_nsu = ult_nsu_resp
+            if on_batch:
+                on_batch(current_nsu, batch_meta)
 
             # 137 = nenhum doc localizado (fim); 138 = doc localizado (continuar)
             if c_stat == "137" or ult_nsu_resp == max_nsu:

@@ -28,3 +28,8 @@ def throttle(service: str) -> None:
         _last[service] = now + wait
     if wait > 0:
         time.sleep(wait)
+
+
+# A SEFAZ exige uma única sequência ascendente de NSU por CNPJ (NT 2014.002).
+# Este lock impede que o sync e a recuperação consultem o NF-e DistDFe ao mesmo tempo.
+nfe_lock = threading.Lock()

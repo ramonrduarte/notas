@@ -362,6 +362,15 @@ def recover_by_period(
     Retorna (total_scaneados, total_salvos, saved_meta).
     """
     is_nfe = tipo == "nfe"
+    if is_nfe:
+        # Sondas em NSUs arbitrários (busca binária/varredura a partir de outro NSU)
+        # são "consulta fora de sequência" pela NT 2014.002: geram cStat 656 e
+        # bloqueiam também o sync diário do mesmo CNPJ.
+        raise RuntimeError(
+            "Recuperação de NF-e por período desativada: o SEFAZ só aceita uma sequência "
+            "de NSU por CNPJ e responde cStat 656 a consultas fora dela. "
+            "Use a recuperação por chave de acesso."
+        )
     url    = (NFE_URL_PROD if tp_amb == "1" else NFE_URL_HOM) if is_nfe else \
              (CTE_URL_PROD if tp_amb == "1" else CTE_URL_HOM)
     action = (f"{NS_WSDL_NFE}/nfeDistDFeInteresse" if is_nfe

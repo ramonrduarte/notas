@@ -76,7 +76,7 @@ def sync_status():
         except Exception:
             pass
 
-    # Bloqueio 656: backoff progressivo (48h → 96h → 168h)
+    # Bloqueio 656: backoff progressivo (3h → 6h → 12h)
     block_info = get_nfe_block_info("nfe")
     blocked_until = block_info["blocked_until"]
 

@@ -81,6 +81,14 @@ def por_chave(body: ChavesBody):
 
     def _run():
         from app.services.recovery_service import recover_by_chaves
+        from app.services import sefaz_throttle
+        # NF-e: nunca consultar o SEFAZ em paralelo com o sync (mesmo CNPJ).
+        lock = sefaz_throttle.nfe_lock if body.tipo == "nfe" else None
+        if lock and not lock.acquire(blocking=False):
+            _status["last_result"] = {"status": "error",
+                                      "mensagem": "Há um sync de NF-e em andamento. Aguarde terminar."}
+            _status["running"] = False
+            return
         try:
             total_req, total_salvo, meta_list = recover_by_chaves(
                 pfx, cfg["cert_password"], cnpj, body.tipo,
@@ -105,6 +113,8 @@ def por_chave(body: ChavesBody):
             _status["last_result"] = {"status": "error", "mensagem": str(e)}
         finally:
             _status["running"] = False
+            if lock:
+                lock.release()
 
     threading.Thread(target=_run, daemon=True).start()
     return {"ok": True, "mensagem": f"Recuperação por chave iniciada: {len(chaves)} chave(s)."}
@@ -116,6 +126,9 @@ def por_periodo(body: PeriodoBody):
         raise HTTPException(409, "Já existe uma recuperação em andamento.")
     if body.tipo not in ("nfe", "cte"):
         raise HTTPException(400, "tipo deve ser 'nfe' ou 'cte'.")
+    if body.tipo == "nfe":
+        raise HTTPException(400, "Recuperação de NF-e por período desativada: consultas fora da "
+                                 "sequência de NSU geram cStat 656 no SEFAZ. Use a recuperação por chave.")
 
     try:
         datetime.strptime(body.data_ini, "%Y-%m-%d")
