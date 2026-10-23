@@ -45,6 +45,17 @@ def init_db():
                 documentos_baixados INTEGER DEFAULT 0,
                 mensagem TEXT
             );
+
+            -- Intervalos de NSU NF-e entregues a outro sistema (ex.: contador) e que
+            -- precisam ser conferidos via consulta avulsa (consNSU).
+            CREATE TABLE IF NOT EXISTS nfe_lacunas (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                inicio INTEGER NOT NULL,
+                fim INTEGER NOT NULL,
+                proximo INTEGER NOT NULL,
+                recuperados INTEGER NOT NULL DEFAULT 0,
+                criado_em TEXT NOT NULL
+            );
         """)
         conn.execute("INSERT OR IGNORE INTO nsu_state (tipo, ult_nsu) VALUES ('nfe', '000000000000000')")
         conn.execute("INSERT OR IGNORE INTO nsu_state (tipo, ult_nsu) VALUES ('cte', '000000000000000')")
@@ -183,3 +194,52 @@ def list_sync_logs(limit: int = 50) -> list:
             "SELECT * FROM sync_log ORDER BY iniciado_em DESC LIMIT ?", (limit,)
         ).fetchall()
         return [dict(r) for r in rows]
+
+
+
+def get_max_document_nsu(tipo: str) -> int:
+    """Maior NSU já gravado na tabela documents para o tipo (0 se nenhum)."""
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT MAX(CAST(nsu AS INTEGER)) AS m FROM documents WHERE tipo = ? AND nsu GLOB '[0-9]*'",
+            (tipo,),
+        ).fetchone()
+        return int(row["m"] or 0)
+
+
+def nsu_exists(tipo: str, nsu: int) -> bool:
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT 1 FROM documents WHERE tipo = ? AND CAST(nsu AS INTEGER) = ? LIMIT 1",
+            (tipo, nsu),
+        ).fetchone()
+        return row is not None
+
+
+def add_lacuna(inicio: int, fim: int):
+    if fim < inicio:
+        return
+    with get_conn() as conn:
+        conn.execute(
+            "INSERT INTO nfe_lacunas (inicio, fim, proximo, criado_em) VALUES (?, ?, ?, ?)",
+            (inicio, fim, inicio, datetime.now().isoformat()),
+        )
+
+
+def list_lacunas() -> list:
+    with get_conn() as conn:
+        rows = conn.execute("SELECT * FROM nfe_lacunas ORDER BY inicio").fetchall()
+        return [dict(r) for r in rows]
+
+
+def update_lacuna(lacuna_id: int, proximo: int, recuperados: int):
+    with get_conn() as conn:
+        conn.execute(
+            "UPDATE nfe_lacunas SET proximo = ?, recuperados = ? WHERE id = ?",
+            (proximo, recuperados, lacuna_id),
+        )
+
+
+def delete_lacuna(lacuna_id: int):
+    with get_conn() as conn:
+        conn.execute("DELETE FROM nfe_lacunas WHERE id = ?", (lacuna_id,))

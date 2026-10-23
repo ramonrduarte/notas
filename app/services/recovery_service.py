@@ -115,6 +115,9 @@ def _parse(xml_text: str, ns: str) -> tuple[str, str, str, str, list]:
 
 def _post(session, url, body, action, timeout=60):
     service = "cte" if "cte.fazenda" in url else "nfe"
+    if service == "nfe" and "<consChNFe>" in body:
+        # consChNFe divide com o consNSU o limite de 20 consultas/hora do SEFAZ
+        service = "nfe_avulsa"
     sefaz_throttle.throttle(service)
     r = session.post(
         url,

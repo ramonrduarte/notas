@@ -20,6 +20,18 @@ NS_WSDL = "http://www.portalfiscal.inf.br/nfe/wsdl/NFeDistribuicaoDFe"
 NS_SOAP = "http://www.w3.org/2003/05/soap-envelope"
 
 
+class ConsumoIndevido(RuntimeError):
+    """cStat 656 no distNSU. ult_sefaz = último NSU que o SEFAZ já entregou ao CNPJ."""
+
+    def __init__(self, x_motivo: str, ult_local: str, ult_sefaz: str):
+        self.ult_local = int(ult_local or 0)
+        self.ult_sefaz = int(ult_sefaz) if (ult_sefaz or "").isdigit() else 0
+        super().__init__(
+            f"NF-e DistDFe: Consumo Indevido (cStat 656) - {x_motivo}. "
+            "O SEFAZ bloqueia o CNPJ por 1 hora; cada nova tentativa reinicia a contagem."
+        )
+
+
 def _build_soap(cnpj: str, ult_nsu: str, tp_amb: str, cuf: str) -> str:
     return f"""<?xml version="1.0" encoding="UTF-8"?>
 <soap12:Envelope xmlns:soap12="http://www.w3.org/2003/05/soap-envelope">
@@ -120,6 +132,101 @@ def _extract_nfe_meta(xml_bytes: bytes) -> dict:
         return {"chave": "", "emitente": "", "destinatario": "", "valor": "", "data_emissao": "", "numero": ""}
 
 
+def _save_docs(docs: list, cnpj: str, xml_dir: Path, direction: str = "ambas",
+               only_authorized: bool = False) -> list:
+    """Grava os XMLs em xml_dir/nfe/AAAA/MM e retorna os metadados dos que foram salvos."""
+    saved = []
+    for nsu, schema, xml_bytes in docs:
+        # Filtro: somente autorizadas (procNFe)
+        if only_authorized and not schema.startswith("procNFe"):
+            continue
+
+        # Filtro de direção (emitidas/recebidas) — só aplica em procNFe
+        if direction != "ambas" and schema.startswith("procNFe"):
+            emit_cnpj, dest_cnpj = _extract_nfe_cnpjs(xml_bytes)
+            if direction == "emitidas" and emit_cnpj != cnpj:
+                continue
+            if direction == "recebidas" and dest_cnpj != cnpj:
+                continue
+
+        meta = _extract_nfe_meta(xml_bytes)
+        chave = meta["chave"] or nsu
+
+        # Determine subfolder by date
+        date_str = meta["data_emissao"][:7].replace("-", "") if meta["data_emissao"] else datetime.now().strftime("%Y%m")
+        year, month = date_str[:4], date_str[4:6]
+        dest_dir = xml_dir / "nfe" / year / month
+        dest_dir.mkdir(parents=True, exist_ok=True)
+
+        filename = f"{chave or nsu}.xml"
+        file_path = dest_dir / filename
+        file_path.write_bytes(xml_bytes)
+
+        saved.append({
+            "nsu": nsu,
+            "chave": meta["chave"],
+            "schema": schema,
+            "file_path": str(file_path.relative_to(xml_dir.parent)),
+            "emitente": meta["emitente"],
+            "destinatario": meta["destinatario"],
+            "valor": meta["valor"],
+            "data_emissao": meta["data_emissao"],
+            "numero": meta["numero"],
+        })
+    return saved
+
+
+def _build_soap_cons_nsu(cnpj: str, nsu: str, tp_amb: str, cuf: str) -> str:
+    return f"""<?xml version="1.0" encoding="UTF-8"?>
+<soap12:Envelope xmlns:soap12="http://www.w3.org/2003/05/soap-envelope">
+  <soap12:Body>
+    <nfeDistDFeInteresse xmlns="{NS_WSDL}">
+      <nfeDadosMsg>
+        <distDFeInt versao="1.01" xmlns="{NS_NFE}">
+          <tpAmb>{tp_amb}</tpAmb>
+          <cUFAutor>{cuf}</cUFAutor>
+          <CNPJ>{cnpj}</CNPJ>
+          <consNSU>
+            <NSU>{nsu.zfill(15)}</NSU>
+          </consNSU>
+        </distDFeInt>
+      </nfeDadosMsg>
+    </nfeDistDFeInteresse>
+  </soap12:Body>
+</soap12:Envelope>"""
+
+
+def consultar_nsu(pfx_path: Path, password: str, cnpj: str, nsu: str,
+                  xml_dir: Path, tp_amb: str = "1", cuf: str = "43",
+                  direction: str = "ambas") -> tuple[str, str, str, list]:
+    """Consulta avulsa de um único NSU (consNSU).
+
+    Diferente do distNSU, não exige seguir a sequência de ultNSU — por isso convive
+    com outro sistema (ex.: contador) que use a fila do mesmo CNPJ. Limite do SEFAZ:
+    20 consultas avulsas (consNSU + consChNFe) por hora por CNPJ.
+    Returns (cStat, xMotivo, maxNSU, saved_meta).
+    """
+    url = NFE_DIST_URL_PROD if tp_amb == "1" else NFE_DIST_URL_HOM
+    with cert_files(pfx_path, password) as (cert_f, key_f):
+        sefaz_throttle.throttle("nfe_avulsa")
+        resp = requests.post(
+            url,
+            data=_build_soap_cons_nsu(cnpj, nsu, tp_amb, cuf).encode("utf-8"),
+            headers={
+                "Content-Type": f'application/soap+xml; charset=utf-8; action="{NS_WSDL}/nfeDistDFeInteresse"',
+            },
+            cert=(cert_f, key_f),
+            verify=True,
+            timeout=60,
+        )
+        resp.raise_for_status()
+
+    c_stat, x_motivo, _, max_nsu, docs = _parse_response(resp.text)
+    logger.info(f"NF-e consNSU {nsu}: cStat={c_stat} ({x_motivo}), {len(docs)} docs, maxNSU={max_nsu}")
+    saved = _save_docs(docs, cnpj, xml_dir, direction) if c_stat == "138" else []
+    return c_stat, x_motivo, max_nsu, saved
+
+
 def sync_nfe(pfx_path: Path, password: str, cnpj: str, ult_nsu: str,
              xml_dir: Path, tp_amb: str = "1", cuf: str = "43",
              cancel_flag=None, direction: str = "ambas",
@@ -169,60 +276,15 @@ def sync_nfe(pfx_path: Path, password: str, cnpj: str, ult_nsu: str,
             logger.info(f"NF-e DistDFe: cStat={c_stat} ({x_motivo}), {len(docs)} docs, maxNSU={max_nsu}")
 
             if c_stat == "656":
-                # O retorno 656 informa o ultNSU que o SEFAZ espera; adota-o para que a
-                # próxima consulta (após o bloqueio) siga a sequência correta.
-                if ult_nsu_resp.isdigit() and int(ult_nsu_resp) > int(current_nsu or "0"):
-                    logger.warning(f"NF-e 656: SEFAZ indica ultNSU {ult_nsu_resp} (local era {current_nsu})")
-                    current_nsu = ult_nsu_resp
-                    if on_batch:
-                        on_batch(current_nsu, [])
-                raise RuntimeError(
-                    f"NF-e DistDFe: Consumo Indevido (cStat 656) - {x_motivo}. "
-                    "O SEFAZ bloqueia o CNPJ por 1 hora; cada nova tentativa reinicia a contagem."
-                )
+                # O retorno 656 informa o último NSU já entregue ao CNPJ (possivelmente a
+                # outro sistema, ex.: contador). Quem chama decide como tratar o salto.
+                raise ConsumoIndevido(x_motivo, current_nsu, ult_nsu_resp)
 
             if c_stat not in ("137", "138"):
                 raise RuntimeError(f"NF-e DistDFe erro: {c_stat} - {x_motivo}")
 
-            batch_meta = []
-            for nsu, schema, xml_bytes in docs:
-                # Filtro: somente autorizadas (procNFe)
-                if only_authorized and not schema.startswith("procNFe"):
-                    continue
-
-                # Filtro de direção (emitidas/recebidas) — só aplica em procNFe
-                if direction != "ambas" and schema.startswith("procNFe"):
-                    emit_cnpj, dest_cnpj = _extract_nfe_cnpjs(xml_bytes)
-                    if direction == "emitidas" and emit_cnpj != cnpj:
-                        continue
-                    if direction == "recebidas" and dest_cnpj != cnpj:
-                        continue
-
-                meta = _extract_nfe_meta(xml_bytes)
-                chave = meta["chave"] or nsu
-
-                # Determine subfolder by date
-                date_str = meta["data_emissao"][:7].replace("-", "") if meta["data_emissao"] else datetime.now().strftime("%Y%m")
-                year, month = date_str[:4], date_str[4:6]
-                dest_dir = xml_dir / "nfe" / year / month
-                dest_dir.mkdir(parents=True, exist_ok=True)
-
-                filename = f"{chave or nsu}.xml"
-                file_path = dest_dir / filename
-                file_path.write_bytes(xml_bytes)
-
-                batch_meta.append({
-                    "nsu": nsu,
-                    "chave": meta["chave"],
-                    "schema": schema,
-                    "file_path": str(file_path.relative_to(xml_dir.parent)),
-                    "emitente": meta["emitente"],
-                    "destinatario": meta["destinatario"],
-                    "valor": meta["valor"],
-                    "data_emissao": meta["data_emissao"],
-                    "numero": meta["numero"],
-                })
-                total_saved += 1
+            batch_meta = _save_docs(docs, cnpj, xml_dir, direction, only_authorized)
+            total_saved += len(batch_meta)
 
             saved_meta.extend(batch_meta)
             current_nsu = ult_nsu_resp

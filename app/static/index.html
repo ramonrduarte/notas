@@ -1056,6 +1056,17 @@ function renderSyncStatus(s) {
     </div>`;
   }
 
+  const lac = s.nfe_lacunas;
+  if (lac && lac.lacunas && lac.lacunas.length) {
+    const pausado = lac.pausado_ate && new Date() < new Date(lac.pausado_ate);
+    const faixas = lac.lacunas.map(l => `${l.inicio}–${l.fim}`).join(', ');
+    footer += `<div style="margin-top:10px;padding:8px 12px;background:var(--surface2);border-radius:6px;border-left:3px solid var(--primary);font-size:13px">
+      🔎 Conferindo NF-e baixadas por outro sistema (NSU ${faixas}): faltam <strong>${lac.faltam}</strong> NSU(s) (~${Math.ceil(lac.faltam / 12)}h)
+      ${pausado ? `<span style="color:var(--warning)">• pausada até ${fmtTime(lac.pausado_ate)}</span>` : ''}
+      ${lac.ultimo_resultado ? `<div class="status-detail" style="margin-top:4px">${lac.ultimo_resultado}</div>` : ''}
+    </div>`;
+  }
+
   if (inBlocked && !s.running) {
     footer += `<div style="margin-top:10px;padding:8px 12px;background:var(--surface2);border-radius:6px;border-left:3px solid var(--warning);font-size:13px">
       <span style="color:var(--warning)">⚠</span>

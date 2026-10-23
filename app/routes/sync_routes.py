@@ -2,7 +2,7 @@ import threading
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 from app import database
-from app.services.sync_service import run_sync, run_recovery, get_nfe_block_info
+from app.services.sync_service import run_sync, run_recovery, get_nfe_block_info, get_lacunas_status
 
 router = APIRouter(prefix="/api/sync", tags=["sync"])
 
@@ -91,6 +91,7 @@ def sync_status():
         "next_scheduled": sched.get("next_scheduled"),
         "cooldown_until": cooldown_until,
         "blocked_until": blocked_until,
+        "nfe_lacunas": get_lacunas_status(),
     }
 
 

@@ -1,6 +1,7 @@
 import logging
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
+from apscheduler.triggers.interval import IntervalTrigger
 
 logger = logging.getLogger(__name__)
 _scheduler = BackgroundScheduler(timezone="America/Sao_Paulo")
@@ -25,6 +26,14 @@ def _run_scheduled_sync():
         logger.error(f"Erro no sync agendado: {e}", exc_info=True)
 
 
+def _run_nfe_lacunas():
+    from app.services.sync_service import run_nfe_lacuna_tick
+    try:
+        run_nfe_lacuna_tick()
+    except Exception as e:
+        logger.error(f"Erro na conferência de lacunas NF-e: {e}", exc_info=True)
+
+
 def start_scheduler(hour: int = 7, minute: int = 0, auto_sync: bool = True):
     _scheduler.remove_all_jobs()
     _scheduler.add_job(
@@ -32,6 +41,15 @@ def start_scheduler(hour: int = 7, minute: int = 0, auto_sync: bool = True):
         CronTrigger(hour=hour, minute=minute),
         id="daily_sync",
         replace_existing=True,
+    )
+    # Lacunas NF-e: 1 consulta consNSU a cada 5 min (12/h, limite SEFAZ é 20/h).
+    _scheduler.add_job(
+        _run_nfe_lacunas,
+        IntervalTrigger(minutes=5),
+        id="nfe_lacunas",
+        replace_existing=True,
+        max_instances=1,
+        coalesce=True,
     )
     if not _scheduler.running:
         _scheduler.start()

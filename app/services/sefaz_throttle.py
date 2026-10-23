@@ -9,6 +9,9 @@ _last: dict[str, float] = {}
 _INTERVALS: dict[str, float] = {
     "nfe": 10.0,
     "cte": 5.0,
+    # Consultas avulsas NF-e (consNSU / consChNFe): limite do SEFAZ é 20/hora por CNPJ.
+    # 1 a cada 5 min = 12/hora, deixando folga para o sistema do contador.
+    "nfe_avulsa": 300.0,
 }
 
 

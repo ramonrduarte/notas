@@ -240,9 +240,152 @@ def _sync_nfe(tipo, log_id, ult_nsu, pfx_path, password, cnpj, xml_dir,
         database.finish_sync_log(log_id, "success", new_nsu, total)
         logger.info(f"Sync {tipo.upper()} concluído: {total} documentos, NSU final {new_nsu}")
         return {"status": "success", "documentos": total, "nsu_final": new_nsu}
+    except nfe_service.ConsumoIndevido as e:
+        msg = str(e)
+        local = int(state["nsu"] or 0)
+        if e.ult_sefaz > local and not tipo.endswith("_hist"):
+            # Outro sistema (ex.: contador) já recebeu os NSUs local+1..ult_sefaz.
+            # Segue a fila a partir do NSU informado e confere o intervalo por consNSU.
+            database.add_lacuna(local + 1, e.ult_sefaz)
+            database.set_ult_nsu(tipo, str(e.ult_sefaz).zfill(15))
+            state["nsu"] = str(e.ult_sefaz).zfill(15)
+            qtd = e.ult_sefaz - local
+            msg += (f" NSUs {local + 1}–{e.ult_sefaz} ({qtd}) foram entregues a outro sistema; "
+                    f"serão conferidos por consulta avulsa ao longo do dia (~{-(-qtd // 12)}h).")
+        logger.warning(msg)
+        database.finish_sync_log(log_id, "error", state["nsu"], 0, msg)
+        return {"status": "error", "mensagem": msg}
     except Exception as e:
         logger.error(f"Erro no sync {tipo.upper()}: {e}", exc_info=True)
         database.finish_sync_log(log_id, "error", state["nsu"], 0, str(e))
         return {"status": "error", "mensagem": str(e)}
     finally:
         sefaz_throttle.nfe_lock.release()
+
+
+# ── Conferência de lacunas NF-e ───────────────────────────────────────────────
+# Quando outro sistema (ex.: contador) usa a fila distNSU do mesmo CNPJ, o 656 do
+# sync diário informa até qual NSU a fila já foi entregue. O intervalo que ficou
+# com o outro sistema vira uma "lacuna", conferida aqui NSU a NSU via consNSU
+# (sem regra de sequência; limite SEFAZ de 20/hora — usamos 12/hora), pulando os
+# NSUs que já existem no banco.
+
+_LACUNA_LOG = "nfe_lacuna"         # tipo no sync_log (não interfere no cooldown/backoff da fila)
+_LACUNA_SEED = "nfe_lacuna_seed"   # nsu_state: marca a criação da lacuna inicial
+_LACUNA_PAUSA_656_HORAS = 2
+_LACUNA_PAUSA_ERRO_HORAS = 1
+_LACUNA_JANELA_SYNC_MIN = 15       # não consulta nos 15 min antes do sync diário
+
+_lacuna_status: dict = {"ultima_consulta": None, "ultimo_resultado": None, "pausado_ate": None}
+
+
+def _semear_lacuna_inicial():
+    """Uma única vez: cria a lacuna entre o maior NSU baixado e o NSU atual da fila
+    (cobre o salto já adotado antes de existir a conferência de lacunas)."""
+    if int(database.get_ult_nsu(_LACUNA_SEED) or 0):
+        return
+    max_doc = database.get_max_document_nsu("nfe")
+    ult_fila = int(database.get_ult_nsu("nfe") or 0)
+    if max_doc and ult_fila > max_doc:
+        database.add_lacuna(max_doc + 1, ult_fila)
+        logger.info(f"Lacuna NF-e inicial criada: NSU {max_doc + 1}–{ult_fila}")
+    database.set_ult_nsu(_LACUNA_SEED, "1")
+
+
+def get_lacunas_status() -> dict:
+    lacunas = database.list_lacunas()
+    faltam = sum(max(0, l["fim"] - l["proximo"] + 1) for l in lacunas)
+    return {"lacunas": lacunas, "faltam": faltam, **_lacuna_status}
+
+
+def _perto_do_sync_diario(cfg: dict, now: datetime) -> bool:
+    alvo = now.replace(hour=int(cfg.get("schedule_hour", 7)),
+                       minute=int(cfg.get("schedule_minute", 0)), second=0, microsecond=0)
+    return timedelta(0) <= alvo - now <= timedelta(minutes=_LACUNA_JANELA_SYNC_MIN)
+
+
+def run_nfe_lacuna_tick() -> dict:
+    """Executa no máximo UMA consulta consNSU. Chamado pelo scheduler a cada 5 min."""
+    cfg = config.load_config()
+    if not cfg.get("sync_nfe", True) or not cfg.get("auto_sync", True):
+        return {"status": "off"}
+
+    _semear_lacuna_inicial()
+
+    now = datetime.now()
+    pausa = _lacuna_status["pausado_ate"]
+    if pausa and now < datetime.fromisoformat(pausa):
+        return {"status": "paused"}
+    if _perto_do_sync_diario(cfg, now):
+        return {"status": "waiting_daily_sync"}
+
+    lacunas = database.list_lacunas()
+    if not lacunas:
+        return {"status": "idle"}
+    lac = lacunas[0]
+
+    # Pula, sem consultar o SEFAZ, os NSUs que já estão no sistema
+    proximo = lac["proximo"]
+    while proximo <= lac["fim"] and database.nsu_exists("nfe", proximo):
+        proximo += 1
+    if proximo > lac["fim"]:
+        return _concluir_lacuna(lac)
+    database.update_lacuna(lac["id"], proximo, lac["recuperados"])
+
+    try:
+        _, pfx_path, cnpj, tp_amb, cuf, xml_dir = _load_base()
+    except RuntimeError as e:
+        return {"status": "off", "mensagem": str(e)}
+
+    if not sefaz_throttle.nfe_lock.acquire(blocking=False):
+        return {"status": "busy"}
+    try:
+        _lacuna_status["ultima_consulta"] = now.isoformat()
+        c_stat, x_motivo, _, metas = nfe_service.consultar_nsu(
+            pfx_path, cfg["cert_password"], cnpj, str(proximo), xml_dir, tp_amb, cuf,
+            direction=cfg.get("nfe_direction", "ambas"),
+        )
+    except Exception as e:
+        logger.error(f"Lacuna NF-e: erro ao consultar NSU {proximo}: {e}")
+        _lacuna_status["ultimo_resultado"] = f"Erro de comunicação no NSU {proximo}: {e}"
+        _lacuna_status["pausado_ate"] = (now + timedelta(hours=_LACUNA_PAUSA_ERRO_HORAS)).isoformat()
+        return {"status": "error", "mensagem": str(e)}
+    finally:
+        sefaz_throttle.nfe_lock.release()
+
+    if c_stat == "656":
+        msg = f"Conferência de lacuna NF-e: Consumo Indevido (cStat 656) no NSU {proximo} - {x_motivo}"
+        _lacuna_status["ultimo_resultado"] = msg
+        _lacuna_status["pausado_ate"] = (now + timedelta(hours=_LACUNA_PAUSA_656_HORAS)).isoformat()
+        log_id = database.start_sync_log(_LACUNA_LOG, str(proximo).zfill(15))
+        database.finish_sync_log(log_id, "error", str(proximo).zfill(15), 0, msg)
+        logger.warning(msg)
+        return {"status": "error", "mensagem": msg}
+
+    if c_stat not in ("137", "138"):
+        _lacuna_status["ultimo_resultado"] = f"NSU {proximo}: cStat {c_stat} - {x_motivo}"
+        _lacuna_status["pausado_ate"] = (now + timedelta(hours=_LACUNA_PAUSA_ERRO_HORAS)).isoformat()
+        logger.warning(f"Lacuna NF-e: {_lacuna_status['ultimo_resultado']}")
+        return {"status": "error", "mensagem": _lacuna_status["ultimo_resultado"]}
+
+    # 138 = documento encontrado; 137 = NSU sem documento disponível -> segue
+    for m in metas:
+        _save_meta("nfe", m)
+    recuperados = lac["recuperados"] + len(metas)
+    _lacuna_status["ultimo_resultado"] = f"NSU {proximo}: cStat {c_stat} - {x_motivo} ({len(metas)} doc salvo(s))"
+    _lacuna_status["pausado_ate"] = None
+    lac.update(proximo=proximo + 1, recuperados=recuperados)
+    database.update_lacuna(lac["id"], lac["proximo"], recuperados)
+    if lac["proximo"] > lac["fim"]:
+        _concluir_lacuna(lac)
+    return {"status": "success", "cStat": c_stat, "documentos": len(metas), "proximo_nsu": proximo + 1}
+
+
+def _concluir_lacuna(lac: dict) -> dict:
+    database.delete_lacuna(lac["id"])
+    msg = (f"Lacuna NF-e NSU {lac['inicio']}–{lac['fim']} conferida: "
+           f"{lac['recuperados']} documento(s) recuperado(s) por consulta avulsa.")
+    log_id = database.start_sync_log(_LACUNA_LOG, str(lac["inicio"]).zfill(15))
+    database.finish_sync_log(log_id, "success", str(lac["fim"]).zfill(15), lac["recuperados"], msg)
+    logger.info(msg)
+    return {"status": "done", "mensagem": msg}
