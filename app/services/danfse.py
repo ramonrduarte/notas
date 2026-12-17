@@ -16,7 +16,8 @@ from reportlab.lib import colors
 from reportlab.lib.pagesizes import A4
 from reportlab.lib.styles import ParagraphStyle
 from reportlab.lib.units import mm
-from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
+from reportlab.platypus import (BaseDocTemplate, Frame, HRFlowable, PageTemplate, Paragraph,
+                                Spacer, Table, TableStyle)
 
 NS = "http://www.sped.fazenda.gov.br/nfse"
 URL_CONSULTA = "https://www.nfse.gov.br/ConsultaPublica/?tpc=1&chave="
@@ -223,19 +224,22 @@ def _pessoa(p: _No) -> dict:
 
 # ─── PDF ──────────────────────────────────────────────────────────────────────
 
-CINZA = colors.HexColor("#EBEBEB")
+CINZA = colors.HexColor("#F0F0F0")
 LINHA = colors.black
-PAGE_MARGIN = 6.35 * mm
+MOLDURA = 3.5 * mm          # borda da página, como no PDF do portal
+PAGE_MARGIN = 5 * mm        # conteúdo um pouco para dentro da moldura
+CANHOTO_H = 13 * mm         # espaço reservado no rodapé para o canhoto
 W = A4[0] - 2 * PAGE_MARGIN
-# colunas do modelo: 2,4 / 48,4 / 98,5 / 154,4 mm
-COLS = [46 * mm, 50.1 * mm, 55.9 * mm, W - 152 * mm]
+# 4 colunas iguais, como no PDF do portal
+COLS = [W / 4] * 4
 
-S_ROT = ParagraphStyle("rot", fontName="Helvetica-Bold", fontSize=6, leading=7)
-S_VAL = ParagraphStyle("val", fontName="Helvetica", fontSize=7, leading=8.4)
-S_TIT = ParagraphStyle("tit", fontName="Helvetica-Bold", fontSize=6.2, leading=8.4)
+S_ROT = ParagraphStyle("rot", fontName="Helvetica-Bold", fontSize=6.2, leading=7.4)
+S_VAL = ParagraphStyle("val", fontName="Helvetica", fontSize=7.5, leading=9)
+S_TIT = ParagraphStyle("tit", fontName="Helvetica-Bold", fontSize=7, leading=9)
+S_ID = ParagraphStyle("id", fontName="Helvetica-Bold", fontSize=7, leading=8.6)
 S_TXT = ParagraphStyle("txt", parent=S_VAL, alignment=4)  # justificado
-S_DEST = ParagraphStyle("dest", fontName="Helvetica-Bold", fontSize=9, leading=11)
-S_AVISO = ParagraphStyle("aviso", fontName="Helvetica-Bold", fontSize=7, leading=8.4,
+S_DEST = ParagraphStyle("dest", fontName="Helvetica-Bold", fontSize=9.5, leading=11.5)
+S_AVISO = ParagraphStyle("aviso", fontName="Helvetica", fontSize=7.5, leading=9,
                          alignment=1)
 
 
@@ -244,10 +248,15 @@ def _p(txt, estilo=S_VAL):
     return Paragraph(txt, estilo)
 
 
-def _campo(rotulo, valor, estilo=S_VAL):
+def _campo(rotulo, valor, estilo=S_VAL, estilo_rot=S_ROT):
     """Célula com rótulo em cima e valor embaixo."""
     v = valor if (valor not in (None, "")) else VAZIO
-    return [_p(rotulo, S_ROT), _p(v, estilo)]
+    return [_p(rotulo, estilo_rot), _p(v, estilo)]
+
+
+def _id(rotulo, valor, estilo=S_VAL):
+    """Campo do bloco de identificação (rótulo maior, como no portal)."""
+    return _campo(rotulo, valor, estilo, S_ID)
 
 
 def _bloco(linhas, spans=(), titulo_linhas=1, destaque=(), linha_abaixo=True):
@@ -255,10 +264,10 @@ def _bloco(linhas, spans=(), titulo_linhas=1, destaque=(), linha_abaixo=True):
     t = Table(linhas, colWidths=COLS)
     st = [
         ("VALIGN", (0, 0), (-1, -1), "TOP"),
-        ("LEFTPADDING", (0, 0), (-1, -1), 1.8 * mm),
-        ("RIGHTPADDING", (0, 0), (-1, -1), 1 * mm),
-        ("TOPPADDING", (0, 0), (-1, -1), 0.6 * mm),
-        ("BOTTOMPADDING", (0, 0), (-1, -1), 1.2 * mm),
+        ("LEFTPADDING", (0, 0), (-1, -1), 1.5 * mm),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 0.8 * mm),
+        ("TOPPADDING", (0, 0), (-1, -1), 0.5 * mm),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 1 * mm),
     ]
     if titulo_linhas:
         st.append(("BACKGROUND", (0, 0), (0, titulo_linhas - 1), CINZA))
@@ -269,9 +278,22 @@ def _bloco(linhas, spans=(), titulo_linhas=1, destaque=(), linha_abaixo=True):
     for a, b in spans:
         st.append(("SPAN", a, b))
     if linha_abaixo:
-        st.append(("LINEBELOW", (0, -1), (-1, -1), 0.75, LINHA))
+        st.append(("LINEBELOW", (0, -1), (-1, -1), 0.6, LINHA))
     t.setStyle(TableStyle(st))
     return t
+
+
+def _texto_livre(rotulo, texto, estilo_rot, linha=True):
+    """Rótulo + texto corrido fora de tabela, para poder quebrar de página."""
+    pad = 1.5 * mm
+    rot = ParagraphStyle("lr", parent=estilo_rot, leftIndent=pad, spaceBefore=0.5 * mm)
+    txt = ParagraphStyle("lt", parent=S_TXT, leftIndent=pad, rightIndent=0.8 * mm,
+                         spaceAfter=1 * mm)
+    out = [_p(rotulo, rot), _p(texto or VAZIO, txt)]
+    if linha:
+        out.append(HRFlowable(width="100%", thickness=0.6, color=LINHA,
+                              spaceBefore=0, spaceAfter=0))
+    return out
 
 
 def _qr(conteudo: str, tamanho=22 * mm):
@@ -380,18 +402,28 @@ def generate_nfse_pdf(xml_bytes: bytes) -> bytes:
     elems = []
 
     # ══ Faixa de título ══
-    logo = [Paragraph("NFS-e", ParagraphStyle("logo", fontName="Helvetica-Bold",
-                                              fontSize=20, leading=21)),
-            Paragraph("Nota Fiscal de Serviço Eletrônica",
-                      ParagraphStyle("logo2", fontName="Helvetica", fontSize=6, leading=7))]
+    logo = Table([[
+        Paragraph("<font color='#1E8C4E'>NFS</font><font color='#1B6FB5'>e</font>",
+                  ParagraphStyle("logo", fontName="Helvetica-Bold", fontSize=21, leading=22)),
+        Paragraph("Nota Fiscal de<br/>Serviço eletrônica",
+                  ParagraphStyle("logo2", fontName="Helvetica", fontSize=7, leading=8,
+                                 textColor=colors.HexColor("#6B6B6B"))),
+    ]], colWidths=[22 * mm, COLS[0] - 25 * mm])
+    logo.setStyle(TableStyle([
+        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+        ("LEFTPADDING", (0, 0), (-1, -1), 0),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 0),
+        ("TOPPADDING", (0, 0), (-1, -1), 0),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 0),
+    ]))
     titulo = Paragraph("<b>DANFSe v2.0</b><br/><b>Documento Auxiliar da NFS-e</b>",
-                       ParagraphStyle("t", fontName="Helvetica", fontSize=9, leading=12,
+                       ParagraphStyle("t", fontName="Helvetica", fontSize=10, leading=12.5,
                                       alignment=1))
     info_amb = Paragraph(
         f"Município: <b>{escape(municipio_emi or VAZIO)}</b><br/>"
-        f"<font size='6'>Ambiente Gerador: {escape(AMB_GER.get(inf.t('ambGer'), VAZIO))}<br/>"
+        f"<font size='6.5'>Ambiente Gerador: {escape(AMB_GER.get(inf.t('ambGer'), VAZIO))}<br/>"
         f"Tipo de Ambiente: {escape(TP_AMB.get(dps.t('tpAmb'), VAZIO))}</font>",
-        ParagraphStyle("amb", fontName="Helvetica", fontSize=8, leading=9.5))
+        ParagraphStyle("amb", fontName="Helvetica", fontSize=8.5, leading=9.5))
     cab = Table([[logo, titulo, info_amb]], colWidths=[COLS[0], COLS[1] + COLS[2] - 10 * mm,
                                                         COLS[3] + 10 * mm])
     cab.setStyle(TableStyle([
@@ -400,7 +432,7 @@ def generate_nfse_pdf(xml_bytes: bytes) -> bytes:
         ("LEFTPADDING", (0, 0), (-1, -1), 1.8 * mm),
         ("TOPPADDING", (0, 0), (-1, -1), 1.5 * mm),
         ("BOTTOMPADDING", (0, 0), (-1, -1), 1.5 * mm),
-        ("LINEBELOW", (0, 0), (-1, -1), 0.75, LINHA),
+        ("LINEBELOW", (0, 0), (-1, -1), 0.6, LINHA),
     ]))
     elems.append(cab)
 
@@ -411,17 +443,16 @@ def generate_nfse_pdf(xml_bytes: bytes) -> bytes:
     qr_cel = [_qr(URL_CONSULTA + chave) if chave else "",
               _p("A autenticidade desta NFS-e pode ser verificada pela leitura deste "
                  "código QR ou pela consulta da chave de acesso no portal nacional da NFS-e",
-                 ParagraphStyle("qrt", fontName="Helvetica", fontSize=5.5, leading=6.5,
-                                alignment=4))]
+                 ParagraphStyle("qrt", fontName="Helvetica", fontSize=6, leading=7))]
     ident = Table([
-        [_campo("CHAVE DE ACESSO DA NFS-E", chave, ParagraphStyle(
-            "ch", fontName="Courier-Bold", fontSize=8.5, leading=10)), "", "", qr_cel],
-        [_campo("NÚMERO DA NFS-E", inf.t("nNFSe"), S_DEST),
-         _campo("COMPETÊNCIA DA NFS-E", _data(dps.t("dCompet"))),
-         _campo("DATA E HORA DA EMISSÃO DA NFS-E", _data_hora(inf.t("dhProc"))), ""],
-        [_campo("NÚMERO DA DPS", dps.t("nDPS")),
-         _campo("SÉRIE DA DPS", dps.t("serie")),
-         _campo("DATA E HORA DA EMISSÃO DA DPS", _data_hora(dps.t("dhEmi"))), ""],
+        [_id("CHAVE DE ACESSO DA NFS-e", chave, ParagraphStyle(
+            "ch", fontName="Helvetica", fontSize=8.5, leading=10)), "", "", qr_cel],
+        [_id("NÚMERO DA NFS-e", inf.t("nNFSe"), S_DEST),
+         _id("COMPETÊNCIA DA NFS-e", _data(dps.t("dCompet"))),
+         _id("DATA E HORA DA EMISSÃO DA NFS-e", _data_hora(inf.t("dhProc"))), ""],
+        [_id("NÚMERO DA DPS", dps.t("nDPS")),
+         _id("SÉRIE DA DPS", dps.t("serie")),
+         _id("DATA E HORA DA EMISSÃO DA DPS", _data_hora(dps.t("dhEmi"))), ""],
     ], colWidths=COLS)
     ident.setStyle(TableStyle([
         ("VALIGN", (0, 0), (-1, -1), "TOP"),
@@ -436,8 +467,8 @@ def generate_nfse_pdf(xml_bytes: bytes) -> bytes:
     elems.append(ident)
 
     elems.append(_bloco([
-        [[_p("EMITENTE DA NFS-E", S_TIT), _p(TP_EMIT.get(dps.t("tpEmit"), VAZIO))],
-         _campo("SITUAÇÃO DA NFS-E", C_STAT.get(inf.t("cStat"), "NFS-e Gerada")),
+        [[_p("EMITENTE DA NFS-e", S_TIT), _p(TP_EMIT.get(dps.t("tpEmit"), VAZIO))],
+         _campo("SITUAÇÃO DA NFS-e", C_STAT.get(inf.t("cStat"), "NFS-e Gerada")),
          _campo("FINALIDADE", FIN_NFSE.get(ibs_dps.t("finNFSe") or dps.t("finNFSe") or "0",
                                            VAZIO)),
          ""],
@@ -483,8 +514,8 @@ def generate_nfse_pdf(xml_bytes: bytes) -> bytes:
          _campo("Local da Prestação / Sigla UF / País", local_prest)],
         [_campo("Descrição da Tributação Nacional", inf.t("xTribNac")), "",
          _campo("Descrição da NBS", inf.t("xNBS")), ""],
-        [_campo("Descrição do Serviço", c_serv.t("xDescServ"), S_TXT), "", "", ""],
-    ], spans=[((0, 1), (1, 1)), ((2, 1), (3, 1)), ((0, 2), (3, 2))]))
+    ], spans=[((0, 1), (1, 1)), ((2, 1), (3, 1))], linha_abaixo=False))
+    elems += _texto_livre("Descrição do Serviço", c_serv.t("xDescServ"), S_ROT)
 
     # ══ Tributação municipal ══
     elems.append(_bloco([
@@ -556,14 +587,14 @@ def generate_nfse_pdf(xml_bytes: bytes) -> bytes:
 
     # ══ Valor total ══
     elems.append(_bloco([
-        [_p("VALOR TOTAL DA NFS-E", S_TIT),
+        [_p("VALOR TOTAL DA NFS-e", S_TIT),
          _campo("Valor da Operação / Serviço", _money(v_serv)),
          _campo("Desconto Incondicionado", _money(v_desc_inc)),
          _campo("Desconto Condicionado", _money(v_desc_cond))],
         [_campo("Total das Retenções (ISSQN / Federais)", _money(v_tot_ret)),
          _campo("Valor Líquido da NFS-e", _money(val_nf.t("vLiq")), S_DEST),
          _campo("Total do IBS/CBS", _money(tot_ibscbs) if tot_ibscbs else VAZIO),
-         _campo("VALOR LÍQUIDO DA NFS-E + IBS/CBS",
+         _campo("VALOR LÍQUIDO DA NFS-e + IBS/CBS",
                 _money(ibs.t("totCIBS/vTotNF")) if ibs else VAZIO, S_DEST)],
     ], destaque=[(3, 1)]))
 
@@ -588,56 +619,73 @@ def generate_nfse_pdf(xml_bytes: bytes) -> bytes:
         info.append("Obra: " + _juntar(serv.t("obra/cObra"), serv.t("obra/inscImobFisc")))
     tt = trib.no("totTrib")
     if tt.t("vTotTrib/vTotTribFed") or tt.t("vTotTrib/vTotTribMun"):
-        info.append("Valor aproximado dos tributos: "
-                    f"Federais {_money(tt.t('vTotTrib/vTotTribFed'))}, "
-                    f"Estaduais {_money(tt.t('vTotTrib/vTotTribEst'))}, "
-                    f"Municipais {_money(tt.t('vTotTrib/vTotTribMun'))}")
+        info.append("Totais Aproximados dos Tributos cfe. Lei nº 12.741/2012: "
+                    f"Federais: {_money(tt.t('vTotTrib/vTotTribFed'))}; "
+                    f"Estaduais: {_money(tt.t('vTotTrib/vTotTribEst'))}; "
+                    f"Municipais: {_money(tt.t('vTotTrib/vTotTribMun'))}")
     elif tt.t("pTotTrib/pTotTribFed"):
-        info.append("Percentual aproximado dos tributos: "
-                    f"Federais {_pct(tt.t('pTotTrib/pTotTribFed'))}, "
-                    f"Estaduais {_pct(tt.t('pTotTrib/pTotTribEst'))}, "
-                    f"Municipais {_pct(tt.t('pTotTrib/pTotTribMun'))}")
+        info.append("Totais Aproximados dos Tributos cfe. Lei nº 12.741/2012: "
+                    f"Federais: {_pct(tt.t('pTotTrib/pTotTribFed'))}; "
+                    f"Estaduais: {_pct(tt.t('pTotTrib/pTotTribEst'))}; "
+                    f"Municipais: {_pct(tt.t('pTotTrib/pTotTribMun'))}")
     elif tt.t("pTotTribSN"):
-        info.append(f"Alíquota aproximada dos tributos (Simples Nacional): "
-                    f"{_pct(tt.t('pTotTribSN'))}")
+        info.append("Totais Aproximados dos Tributos cfe. Lei nº 12.741/2012 "
+                    f"(Simples Nacional): {_pct(tt.t('pTotTribSN'))}")
 
-    elems.append(_bloco([
-        [[_p("INFORMAÇÕES COMPLEMENTARES", S_TIT), Spacer(1, 1 * mm),
-          _p("\n".join(info) or VAZIO, S_TXT)], "", "", ""],
-    ], spans=[((0, 0), (3, 0))], titulo_linhas=0, linha_abaixo=False))
+    elems += _texto_livre("INFORMAÇÕES COMPLEMENTARES", "\n".join(info), S_TIT,
+                          linha=False)
 
-    # ══ Canhoto ══
-    canhoto_elems = [Spacer(1, 3 * mm)]
+    # ══ Canhoto ══ (preso no rodapé da 1ª página, como no portal)
     canhoto = Table([[
-        _campo("DATA CIENTIFICAÇÃO", " "),
+        _campo("DATA CIENTIFICAÇÃO:", " "),
         _campo("IDENTIFICAÇÃO E ASSINATURA", " "),
         _campo("Nº NFS-e / CHAVE NFS-e", _juntar(inf.t("nNFSe"), chave)), "",
-    ]], colWidths=[COLS[0], COLS[1], COLS[2] + COLS[3] - 2 * mm, 2 * mm])
+    ]], colWidths=COLS, rowHeights=[CANHOTO_H - 2 * mm])
     canhoto.setStyle(TableStyle([
         ("VALIGN", (0, 0), (-1, -1), "TOP"),
         ("SPAN", (2, 0), (3, 0)),
-        ("BOX", (0, 0), (0, 0), 0.5, LINHA),
-        ("BOX", (1, 0), (1, 0), 0.5, LINHA),
-        ("BOX", (2, 0), (3, 0), 0.5, LINHA),
-        ("LEFTPADDING", (0, 0), (-1, -1), 1.8 * mm),
+        ("BOX", (0, 0), (0, 0), 0.6, LINHA),
+        ("BOX", (1, 0), (1, 0), 0.6, LINHA),
+        ("BOX", (2, 0), (3, 0), 0.6, LINHA),
+        ("LEFTPADDING", (0, 0), (-1, -1), 1.5 * mm),
         ("TOPPADDING", (0, 0), (-1, -1), 0.8 * mm),
-        ("BOTTOMPADDING", (0, 0), (-1, -1), 3 * mm),
     ]))
-    canhoto_elems.append(canhoto)
 
-    def _montar(partes):
+    def _moldura(c, doc):
+        c.saveState()
+        c.setLineWidth(0.8)
+        c.rect(MOLDURA, MOLDURA, A4[0] - 2 * MOLDURA, A4[1] - 2 * MOLDURA)
+        c.restoreState()
+
+    def _moldura_canhoto(c, doc):
+        _moldura(c, doc)
+        if doc.page == 1:
+            canhoto.wrapOn(c, W, CANHOTO_H)
+            canhoto.drawOn(c, PAGE_MARGIN, PAGE_MARGIN)
+
+    def _montar(com_canhoto):
         buf = BytesIO()
-        doc = SimpleDocTemplate(buf, pagesize=A4, leftMargin=PAGE_MARGIN,
-                                rightMargin=PAGE_MARGIN, topMargin=PAGE_MARGIN,
-                                bottomMargin=PAGE_MARGIN, title=f"DANFSe {inf.t('nNFSe')}",
-                                author=p_emit["nome"] or "")
-        doc.build(list(partes))
+        doc = BaseDocTemplate(buf, pagesize=A4, title=f"DANFSe {inf.t('nNFSe')}",
+                              author=p_emit["nome"] or "")
+
+        def _frame(rodape):
+            # sem padding interno: as tabelas ocupam exatamente a largura W
+            return Frame(PAGE_MARGIN, PAGE_MARGIN + rodape, W,
+                         A4[1] - 2 * PAGE_MARGIN - rodape, leftPadding=0, rightPadding=0,
+                         topPadding=0, bottomPadding=0)
+
+        primeira = PageTemplate("primeira", [_frame(CANHOTO_H if com_canhoto else 0)],
+                                onPage=_moldura_canhoto if com_canhoto else _moldura,
+                                autoNextPageTemplate="demais")
+        demais = PageTemplate("demais", [_frame(0)], onPage=_moldura)
+        doc.addPageTemplates([primeira, demais])
+        doc.build(list(elems))
         return buf.getvalue(), doc.page
 
     # Como no modelo do portal: o canhoto só sai se couber sem abrir outra página.
-    pdf, paginas = _montar(elems + canhoto_elems)
+    pdf, paginas = _montar(True)
     if paginas > 1:
-        pdf_sem, paginas_sem = _montar(elems)
+        pdf_sem, paginas_sem = _montar(False)
         if paginas_sem < paginas:
             pdf = pdf_sem
     return pdf
